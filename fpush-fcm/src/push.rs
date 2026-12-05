@@ -188,7 +188,7 @@ fn create_push_message(token: String, scope: WakeScope) -> Message {
         data: Some(data),
         token: Some(token),
         android: Some(AndroidConfig {
-            priority: Some("NORMAL".to_string()),
+            priority: Some("HIGH".to_string()),
             collapse_key,
             ..Default::default()
         }),
@@ -201,14 +201,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn push_message_is_normal_priority_and_collapsible() {
+    fn generic_wake_is_high_priority_and_collapsible() {
         let msg = serde_json::to_value(create_push_message(
             "token".to_string(),
             WakeScope::default(),
         ))
         .unwrap();
         assert_eq!(msg["token"], "token");
-        assert_eq!(msg["android"]["priority"], "NORMAL");
+        assert_eq!(msg["android"]["priority"], "HIGH");
         assert_eq!(msg["android"]["collapseKey"], "fpush");
         assert_eq!(msg["data"], serde_json::json!({}));
         assert!(msg["notification"].is_null());
@@ -224,7 +224,7 @@ mod tests {
         // The FCM client strips null properties before serializing the request.
         google_fcm1::common::remove_json_null_values(&mut msg);
         assert_eq!(msg["data"][ACCOUNTS_DATA_KEY], format!("{FIRST},{SECOND}"));
-        assert_eq!(msg["android"]["priority"], "NORMAL");
+        assert_eq!(msg["android"]["priority"], "HIGH");
         assert!(msg["android"].get("collapseKey").is_none());
     }
 

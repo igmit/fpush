@@ -196,7 +196,7 @@ This section describes all fcm related push options.
 
 Path to the fcm json file created by google.
 
-FCM sends data-only wakes at normal priority. Android can defer these wakes while the device is in Doze.
+FCM sends Android data-only wakes at high priority to support timely chat alerts, including during Doze. Firebase may downgrade priority when wakes routinely produce no visible notification. [Firebase Android message priority](https://firebase.google.com/docs/cloud-messaging/android-message-priority)
 Generic wakes use the fixed Android collapse key `fpush`, so FCM can retain the latest queued generic wake per device.
 One generic wake lets the app catch up for every account on that device.
 
