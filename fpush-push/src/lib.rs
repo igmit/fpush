@@ -6,9 +6,13 @@ pub use fpush_config::PushConfig;
 
 mod push_handler;
 pub use push_handler::handle_push_request;
+#[cfg(feature = "enable_fcm_support")]
+mod fcm_rate_limit;
 mod push_module;
 
 use dashmap::DashMap;
+pub use fpush_traits::wake::{WakeScope, ACCOUNT_HINT_OPTION, ACCOUNT_WAKE_FEATURE};
+use push_handler::handle_scoped_push_request;
 use push_module::{PushModule, PushModuleEnum, PushModuleMapArc};
 use std::sync::Arc;
 
@@ -34,13 +38,20 @@ impl FpushPush {
         for (push_module_id, module_config) in module_config.config() {
             let (is_default_module, push_module) =
                 Self::init_push_module(push_module_id.clone(), module_config).await;
+            let push_module = Arc::new(push_module);
             self.push_modules
-                .insert(push_module_id.to_string(), push_module);
+                .insert(push_module_id.to_string(), push_module.clone());
             if is_default_module {
                 default_counter += 1;
                 info!("Loading {} as default push module", push_module_id);
-                let (_, push_module) =
-                    Self::init_push_module(push_module_id.clone(), module_config).await;
+                let push_module = if push_module.is_fcm() {
+                    // The named module and its alias target the same token budget.
+                    push_module
+                } else {
+                    let (_, push_module) =
+                        Self::init_push_module(push_module_id.clone(), module_config).await;
+                    Arc::new(push_module)
+                };
                 self.push_modules.insert("default".to_string(), push_module);
             }
         }
@@ -96,8 +107,28 @@ impl FpushPush {
 
     #[inline(always)]
     pub async fn push(&self, module_id: &str, token: String) -> PushRequestResult<()> {
-        if let Some(push_module) = self.push_modules.get(module_id) {
-            handle_push_request(push_module.value(), token).await
+        self.push_scoped(module_id, token, WakeScope::default())
+            .await
+    }
+
+    pub fn supports_account_scoped_wakes(&self) -> bool {
+        self.push_modules
+            .iter()
+            .any(|entry| entry.value().supports_account_scoped_wakes())
+    }
+
+    pub async fn push_scoped(
+        &self,
+        module_id: &str,
+        token: String,
+        scope: WakeScope,
+    ) -> PushRequestResult<()> {
+        let push_module = self
+            .push_modules
+            .get(module_id)
+            .map(|entry| entry.value().clone());
+        if let Some(push_module) = push_module {
+            handle_scoped_push_request(&push_module, token, scope).await
         } else {
             debug!("Unknown push_module requested: {}", module_id);
             Err(PushRequestError::UnknownPushModule)

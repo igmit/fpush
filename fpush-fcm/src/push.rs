@@ -1,6 +1,7 @@
 use std::{collections::HashMap, path::Path};
 
 use fpush_traits::push::{PushError, PushResult, PushTrait};
+use fpush_traits::wake::{WakeScope, ACCOUNTS_DATA_KEY};
 
 use async_trait::async_trait;
 use google_fcm1::{
@@ -135,8 +136,14 @@ fn map_fcm_error(error: &FcmErrorDetails) -> PushError {
 impl PushTrait for FpushFcm {
     #[inline(always)]
     async fn send(&self, token: String) -> PushResult<()> {
+        self.send_scoped(token, WakeScope::default()).await
+    }
+}
+
+impl FpushFcm {
+    pub async fn send_scoped(&self, token: String, scope: WakeScope) -> PushResult<()> {
         let req = SendMessageRequest {
-            message: Some(create_push_message(token)),
+            message: Some(create_push_message(token, scope)),
             validate_only: None,
         };
 
@@ -167,14 +174,22 @@ impl PushTrait for FpushFcm {
 }
 
 #[inline(always)]
-fn create_push_message(token: String) -> Message {
+fn create_push_message(token: String, scope: WakeScope) -> Message {
+    let (data, collapse_key) = match scope.account_list() {
+        Some(accounts) => (
+            HashMap::from([(ACCOUNTS_DATA_KEY.to_owned(), accounts)]),
+            None,
+        ),
+        // A generic wake covers the whole installation. Scoped wakes can
+        // cover different accounts, so FCM must deliver each independently.
+        None => (HashMap::new(), Some("fpush".to_owned())),
+    };
     Message {
-        data: Some(HashMap::new()),
+        data: Some(data),
         token: Some(token),
         android: Some(AndroidConfig {
             priority: Some("NORMAL".to_string()),
-            // One generic wake can trigger a catch-up for every account on the device.
-            collapse_key: Some("fpush".to_string()),
+            collapse_key,
             ..Default::default()
         }),
         ..Default::default()
@@ -187,11 +202,30 @@ mod tests {
 
     #[test]
     fn push_message_is_normal_priority_and_collapsible() {
-        let msg = serde_json::to_value(create_push_message("token".to_string())).unwrap();
+        let msg = serde_json::to_value(create_push_message(
+            "token".to_string(),
+            WakeScope::default(),
+        ))
+        .unwrap();
         assert_eq!(msg["token"], "token");
         assert_eq!(msg["android"]["priority"], "NORMAL");
         assert_eq!(msg["android"]["collapseKey"], "fpush");
+        assert_eq!(msg["data"], serde_json::json!({}));
         assert!(msg["notification"].is_null());
+    }
+
+    #[test]
+    fn scoped_message_includes_all_hints_and_cannot_replace_other_wakes() {
+        const FIRST: &str = "11111111-1111-1111-1111-111111111111";
+        const SECOND: &str = "22222222-2222-2222-2222-222222222222";
+        let mut scope = WakeScope::from_account_hint(FIRST.to_owned());
+        scope.merge(WakeScope::from_account_hint(SECOND.to_owned()));
+        let mut msg = serde_json::to_value(create_push_message("token".to_owned(), scope)).unwrap();
+        // The FCM client strips null properties before serializing the request.
+        google_fcm1::common::remove_json_null_values(&mut msg);
+        assert_eq!(msg["data"][ACCOUNTS_DATA_KEY], format!("{FIRST},{SECOND}"));
+        assert_eq!(msg["android"]["priority"], "NORMAL");
+        assert!(msg["android"].get("collapseKey").is_none());
     }
 
     fn fcm_error(body: serde_json::Value) -> PushError {
