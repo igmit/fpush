@@ -160,9 +160,7 @@ It is not advised to disable the ratelimiting
 
 ##### `ratelimitTime`
 
-Minimal time between pushes for each push token.
-If two push IQs are received for the same token within less time, the latter one is queued.
-If more push request arrive for a token, while one push request is already queued, all further requests are ignored and an wait IQ is replied until the configured `ratelimitTime` is over.
+Minimum time between pushes to a token. The next push request within that interval can queue a send for the end of the interval. Additional FCM requests add their account hints to the queued wake. Other push modules drop additional requests while a send is queued. fpush acknowledges the additional requests in both cases.
 
 ##### `ratelimitCleanupInterval`
 
@@ -198,9 +196,15 @@ This section describes all fcm related push options.
 
 Path to the fcm json file created by google.
 
-FCM sends data-only wakes at normal priority with the fixed Android collapse key `fpush`.
-Android can defer these wakes while the device is in Doze.
-The collapse key lets FCM retain the latest queued wake per device. A generic wake lets the app catch up for every account on that device.
+FCM sends data-only wakes at normal priority. Android can defer these wakes while the device is in Doze.
+Generic wakes use the fixed Android collapse key `fpush`, so FCM can retain the latest queued generic wake per device.
+One generic wake lets the app catch up for every account on that device.
+
+Clients can discover account-scoped FCM wakes through the component's `urn:mpjabber:push:fcm-account:0` feature. The client can add a lowercase UUID in the `mpjabber#fcm-account` XMPP push publish option. The account server forwards this opaque registration ID to fpush along with its usual publish options.
+
+The FCM rate limit still applies per push module and device token. An FCM module shares that budget with its `default` alias. Wakes arriving while one send is queued contribute their registration IDs to that send. A scoped wake carries up to 32 comma-separated IDs in the FCM `mpjabber_accounts` data field. It omits the collapse key so a wake for one account cannot replace a wake for another. The gateway sends a generic wake when the IDs are missing, ambiguous, or exceed the limit, or when an earlier send failed temporarily or is still unresolved. FCM modules with rate limiting disabled send generic wakes.
+
+Firebase can discard the pending non-collapsible messages at its 100-message offline queue limit. Android clients can use `onDeletedMessages()` to recover from their own message archive. [Firebase queue behavior](https://firebase.google.com/docs/cloud-messaging/customize-messages/collapsible-message-types) · [Android recovery callback](https://firebase.google.com/docs/cloud-messaging/android/receive-messages#override-ondeletedmessages)
 
 ### `timeout`
 
@@ -289,8 +293,7 @@ Improve ratelimit acurracy by waiting a random delay before handling each push m
 For each incomming push event fpush spawns a new tokio thread.
 Within each thread fpush checks if the supplied token is blocked or if the token is ratelimited.
 After a push message was sent for a token, fpush ratelimits the token (if configured) for a configured time to reduce the battery consumption of the remote device.
-Due to the multi thread design, two directly consecutive push events for the same token may not be correctly ratelimited.
-Hence, adding a random async delay helps to improve the accuracy while keeping memory and cpu consumption low.
+FCM reserves its next send atomically for each token. Other push modules can use a random async delay to reduce races between requests for the same token.
 
 <a name="expandability"></a>
 ### Expandability
