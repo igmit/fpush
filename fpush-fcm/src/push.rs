@@ -86,7 +86,6 @@ struct FcmErrorDetails {
 // detail types (e.g. google.rpc.BadRequest) can come along with it.
 #[derive(Debug, Deserialize)]
 struct FcmErrorDetail {
-    #[allow(dead_code)]
     #[serde(rename = "@type", default)]
     type_url: String,
     #[serde(rename = "errorCode", default)]
@@ -111,7 +110,12 @@ enum FcmErrorCode {
 // Only errors caused by the token itself may block it. Outages, quota and our
 // own credentials are temporary and must not get the token blocked.
 fn map_fcm_error(error: &FcmErrorDetails) -> PushError {
-    match error.details.iter().find_map(|d| d.error_code.as_ref()) {
+    let fcm_code = error
+        .details
+        .iter()
+        .filter(|detail| detail.type_url == "type.googleapis.com/google.firebase.fcm.v1.FcmError")
+        .find_map(|detail| detail.error_code.as_ref());
+    match fcm_code {
         Some(FcmErrorCode::Unregistered) | Some(FcmErrorCode::SenderIdMismatch) => {
             PushError::TokenBlocked
         }
@@ -120,9 +124,8 @@ fn map_fcm_error(error: &FcmErrorDetails) -> PushError {
         | Some(FcmErrorCode::Internal)
         | Some(FcmErrorCode::ThirdPartyAuthError) => PushError::PushEndpointTmp,
         _ => match error.code {
-            404 => PushError::TokenBlocked,
             429 => PushError::TokenRateLimited,
-            401 | 403 | 500..=599 => PushError::PushEndpointTmp,
+            401 | 403 | 404 | 500..=599 => PushError::PushEndpointTmp,
             code => PushError::Unknown(code),
         },
     }
@@ -168,11 +171,9 @@ fn create_push_message(token: String) -> Message {
     Message {
         data: Some(HashMap::new()),
         token: Some(token),
-        // Data-only messages default to normal priority, which Android defers while the
-        // device is in Doze. A wake-up is only useful if it arrives now.
         android: Some(AndroidConfig {
-            priority: Some("HIGH".to_string()),
-            // Pushes carry no payload, so a device coming back online only needs one.
+            priority: Some("NORMAL".to_string()),
+            // One generic wake can trigger a catch-up for every account on the device.
             collapse_key: Some("fpush".to_string()),
             ..Default::default()
         }),
@@ -185,10 +186,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn push_message_is_high_priority() {
+    fn push_message_is_normal_priority_and_collapsible() {
         let msg = serde_json::to_value(create_push_message("token".to_string())).unwrap();
         assert_eq!(msg["token"], "token");
-        assert_eq!(msg["android"]["priority"], "HIGH");
+        assert_eq!(msg["android"]["priority"], "NORMAL");
         assert_eq!(msg["android"]["collapseKey"], "fpush");
         assert!(msg["notification"].is_null());
     }
@@ -208,6 +209,27 @@ mod tests {
             "details": [{"@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
                          "errorCode": "UNREGISTERED"}]}}));
         assert!(matches!(err, PushError::TokenBlocked));
+    }
+
+    #[test]
+    fn not_found_without_a_token_error_is_temporary() {
+        let err = fcm_error(serde_json::json!({"error": {"code": 404}}));
+        assert!(matches!(err, PushError::PushEndpointTmp));
+
+        let err = fcm_error(serde_json::json!({"error": {
+            "code": 404, "message": "Project not found.", "status": "NOT_FOUND",
+            "details": [{"@type": "type.googleapis.com/google.rpc.ResourceInfo",
+                         "resourceType": "firebase.googleapis.com/Project"}]}}));
+        assert!(matches!(err, PushError::PushEndpointTmp));
+    }
+
+    #[test]
+    fn token_error_code_from_an_unrelated_detail_is_ignored() {
+        let err = fcm_error(serde_json::json!({"error": {
+            "code": 404, "status": "NOT_FOUND",
+            "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                         "errorCode": "UNREGISTERED"}]}}));
+        assert!(matches!(err, PushError::PushEndpointTmp));
     }
 
     #[test]

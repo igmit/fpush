@@ -198,9 +198,9 @@ This section describes all fcm related push options.
 
 Path to the fcm json file created by google.
 
-FCM pushes are sent as data-only messages with `android.priority` set to `HIGH` and a fixed `android.collapse_key`.
-Normal priority messages are held back by Android while the device is in Doze, so the app would not be woken until the next maintenance window.
-Since pushes carry no payload, the collapse key lets FCM keep only the latest one for devices that are offline.
+FCM sends data-only wakes at normal priority with the fixed Android collapse key `fpush`.
+Android can defer these wakes while the device is in Doze.
+The collapse key lets FCM retain the latest queued wake per device. A generic wake lets the app catch up for every account on that device.
 
 ### `timeout`
 
