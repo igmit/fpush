@@ -16,3 +16,9 @@ serde_json.workspace = true
 a2.workspace = true
 
 fpush-traits.workspace = true
+lru-cache = "0.1.2"
+sha2 = "0.10"
+tokio = { workspace = true, features = ["sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

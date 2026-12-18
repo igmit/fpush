@@ -36,7 +36,9 @@ async fn main() {
         }
     };
 
-    let push_impl: Arc<FpushPush> = Arc::new(FpushPush::new(settings.push_modules()).await);
+    let push_impl: Arc<FpushPush> = Arc::new(
+        FpushPush::with_apns_limits(settings.push_modules(), *settings.apns_limits()).await,
+    );
 
     loop {
         info!(

@@ -661,9 +661,12 @@ dependencies = [
  "async-trait",
  "fpush-traits",
  "log",
+ "lru-cache",
  "serde",
  "serde_derive",
  "serde_json",
+ "sha2",
+ "tokio",
 ]
 
 [[package]]

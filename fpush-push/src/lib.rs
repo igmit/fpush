@@ -9,6 +9,8 @@ pub use push_handler::handle_push_request;
 #[cfg(feature = "enable_fcm_support")]
 mod fcm_rate_limit;
 mod push_module;
+#[cfg(feature = "enable_apns_support")]
+pub use fpush_apns::ApnsLimits;
 
 use dashmap::DashMap;
 pub use fpush_traits::wake::{WakeScope, ACCOUNT_HINT_OPTION, ACCOUNT_WAKE_FEATURE};
@@ -22,11 +24,27 @@ pub type FpushPushArc = Arc<FpushPush>;
 
 pub struct FpushPush {
     push_modules: PushModuleMapArc,
+    #[cfg(feature = "enable_apns_support")]
+    apns_guard: Arc<fpush_apns::ApnsGuard>,
 }
 
 impl FpushPush {
     pub async fn new(module_config: &FpushPushConfig) -> Self {
+        Self::with_apns_limits(
+            module_config,
+            #[cfg(feature = "enable_apns_support")]
+            ApnsLimits::default(),
+        )
+        .await
+    }
+
+    pub async fn with_apns_limits(
+        module_config: &FpushPushConfig,
+        #[cfg(feature = "enable_apns_support")] limits: ApnsLimits,
+    ) -> Self {
         let mut a = Self {
+            #[cfg(feature = "enable_apns_support")]
+            apns_guard: Arc::new(fpush_apns::ApnsGuard::new(limits)),
             push_modules: Arc::new(DashMap::default()),
         };
         a.load_push_modules(module_config).await;
@@ -36,8 +54,9 @@ impl FpushPush {
     async fn load_push_modules(&mut self, module_config: &FpushPushConfig) {
         let mut default_counter = 0;
         for (push_module_id, module_config) in module_config.config() {
-            let (is_default_module, push_module) =
-                Self::init_push_module(push_module_id.clone(), module_config).await;
+            let (is_default_module, push_module) = self
+                .init_push_module(push_module_id.clone(), module_config)
+                .await;
             let push_module = Arc::new(push_module);
             self.push_modules
                 .insert(push_module_id.to_string(), push_module.clone());
@@ -48,8 +67,9 @@ impl FpushPush {
                     // The named module and its alias target the same token budget.
                     push_module
                 } else {
-                    let (_, push_module) =
-                        Self::init_push_module(push_module_id.clone(), module_config).await;
+                    let (_, push_module) = self
+                        .init_push_module(push_module_id.clone(), module_config)
+                        .await;
                     Arc::new(push_module)
                 };
                 self.push_modules.insert("default".to_string(), push_module);
@@ -62,7 +82,11 @@ impl FpushPush {
 
     /// Load and init push module using the provided configuration
     /// Return true if the push module is the default push module
-    async fn init_push_module(key: String, module_config: &PushConfig) -> (bool, PushModuleEnum) {
+    async fn init_push_module(
+        &self,
+        key: String,
+        module_config: &PushConfig,
+    ) -> (bool, PushModuleEnum) {
         match module_config {
             #[cfg(feature = "enable_apns_support")]
             PushConfig::Apple {
@@ -71,8 +95,14 @@ impl FpushPush {
                 ratelimit,
                 is_default_module,
             } => {
-                let apple_push_module =
-                    PushModule::new_apple_module(key.clone(), apns, blacklist, ratelimit).unwrap();
+                let apple_push_module = PushModule::new_apple_module(
+                    key.clone(),
+                    apns,
+                    blacklist,
+                    ratelimit,
+                    self.apns_guard.clone(),
+                )
+                .unwrap();
                 (*is_default_module, PushModuleEnum::Apple(apple_push_module))
             }
             #[cfg(feature = "enable_fcm_support")]
@@ -138,10 +168,11 @@ impl FpushPush {
         {
             let selected = self.push_modules.get(module_id)?.value().clone();
             if let PushModuleEnum::Apple(module) = selected.as_ref() {
-                if module.push.allows_voip(domain) {
-                    let result = module.push.send_voip(token, iv, encrypted).await;
-                    return Some(result.map_err(|_| PushRequestError::Internal));
-                }
+                return module
+                    .push
+                    .try_voip(domain, token, iv, encrypted)
+                    .await
+                    .map(voip_reply);
             }
         }
         None
@@ -169,5 +200,36 @@ impl FpushPush {
             debug!("Unknown push_module requested: {}", module_id);
             Err(PushRequestError::UnknownPushModule)
         }
+    }
+}
+
+#[cfg(feature = "enable_apns_support")]
+fn voip_reply(result: fpush_traits::push::PushResult<()>) -> PushRequestResult<()> {
+    use fpush_traits::push::PushError;
+    // Acknowledge intentional drops. Even a stale PushKit token must never
+    // cause a permanent error that cancels the shared message registration.
+    match result {
+        Ok(()) | Err(PushError::TokenBlocked | PushError::TokenRateLimited) => Ok(()),
+        Err(_) => Err(PushRequestError::Internal),
+    }
+}
+
+#[cfg(all(test, feature = "enable_apns_support"))]
+#[test]
+fn voip_replies_never_disable_message_push() {
+    use fpush_traits::push::PushError;
+    assert!(voip_reply(Ok(())).is_ok());
+    for e in [PushError::TokenBlocked, PushError::TokenRateLimited] {
+        assert!(voip_reply(Err(e)).is_ok());
+    }
+    for e in [
+        PushError::PushEndpointTmp,
+        PushError::PushEndpointPersistent,
+        PushError::Unknown(599),
+    ] {
+        assert!(matches!(
+            voip_reply(Err(e)),
+            Err(PushRequestError::Internal)
+        ));
     }
 }

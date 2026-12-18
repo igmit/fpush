@@ -116,7 +116,7 @@ async fn handle_iq(conn: &mpsc::Sender<Iq>, push_modules: FpushPushArc, stanza: 
                             features.push(xmpp_parsers::disco::Feature::new(ACCOUNT_WAKE_FEATURE));
                         }
                         for module in push_modules.voip_modules(from.domain().as_str()) {
-                            features.push(xmpp_parsers::disco::Feature::new(&format!(
+                            features.push(xmpp_parsers::disco::Feature::new(format!(
                                 "urn:mpjabber:push:voip:0#{module}"
                             )));
                         }
@@ -172,10 +172,7 @@ async fn handle_iq(conn: &mpsc::Sender<Iq>, push_modules: FpushPushArc, stanza: 
                     return;
                 }
             };
-            debug!(
-                "Selected push_module {} for JID {} with token {}",
-                module_id, from, token
-            );
+            debug!("Selected push_module {} for JID {}", module_id, from);
             if let Some((device, iv, encrypted)) = call {
                 if let Some(result) = push_modules
                     .try_voip(&module_id, from.domain().as_str(), &device, &iv, &encrypted)
@@ -279,7 +276,7 @@ fn voip_invitation(from: &Jid, root: &Element) -> Option<(String, String, String
     if !(64..=512).contains(&token.len())
         || token.len() % 2 != 0
         || !token.bytes().all(|c| c.is_ascii_hexdigit())
-        || publish.attr("node")? == token
+        || publish.attr("node")?.eq_ignore_ascii_case(&token)
     {
         return None;
     }
@@ -393,6 +390,7 @@ mod tests {
             xml.replace(&field, ""),
             xml.replace(&field, &field.repeat(2)),
             xml.replace("messages", &token),
+            xml.replace("messages", &token.to_ascii_uppercase()),
         ] {
             assert!(voip_invitation(&domain, &bad.parse().unwrap()).is_none());
         }

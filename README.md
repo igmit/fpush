@@ -63,7 +63,9 @@ XMPP servers remove a device's push registration when the app server answers wit
 | Situation | Reply |
 |---|---|
 | Push sent, or dropped by the ratelimit | `result` |
-| Token reported invalid by APNS/FCM, or blocked for that reason | `cancel` / `policy-violation` |
+| Ordinary message token reported invalid by APNS/FCM, or blocked for that reason | `cancel` / `policy-violation` |
+| Duplicate, throttled or invalid PushKit invitation | `result` |
+| No free APNs request slot | `wait` / `internal-server-error` |
 | Malformed push IQ | `cancel` / `bad-request` |
 | Push endpoint unreachable or temporary push error | `wait` / `internal-server-error` |
 | Token blocked after an unclassified push error | `wait` / `internal-server-error` |
@@ -110,8 +112,33 @@ XMPP servers remove a device's push registration when the app server answers wit
 }
 ```
 
-The configuration file consists of three sections.
-XMPP component settings (`component`) the push module configurations (`pushModules`) and a timeout config for the xmpp connection (`timeout`).
+The configuration contains `component` and `pushModules`. You can also set `timeout` for the XMPP connection and `apnsLimits` for Apple delivery.
+
+### `apnsLimits`
+
+Add this optional object at the **top level** of `settings.json`, alongside `pushModules`. The example shows the defaults. You can override individual fields and restart fpush without rebuilding. All values must be positive integers. Unknown fields inside `apnsLimits` fail startup.
+
+```json
+{
+    "apnsLimits": {
+        "maxConcurrentRequests": 100,
+        "voipPerDevicePerMinute": 5,
+        "voipPerDomainPerSecond": 30,
+        "voipDuplicateSeconds": 60,
+        "voipInvalidTokenSeconds": 86400,
+        "voipCooldownSeconds": 60
+    }
+}
+```
+
+- `maxConcurrentRequests` caps simultaneous outgoing Apple requests across calls, ordinary alerts, modules and aliases in one process. A full gateway returns a temporary XMPP error immediately. It does not queue the request.
+- The two VoIP rates count APNs attempts in rolling windows. Each recipient account domain shares its allowance across modules. Each PushKit token shares its allowance across domains for the same topic and APNs environment. Failed sends count. Suppressed requests consume neither allowance.
+- `voipDuplicateSeconds` suppresses identical encrypted invitations to one device while delivery is pending and for this many seconds after APNs accepts them. A transient failure allows retry within the rate limits. Only the phone can match a freshly encrypted copy by call ID.
+- `voipInvalidTokenSeconds` suppresses a PushKit token after HTTP 410, `BadDeviceToken` or `DeviceTokenNotForTopic`. A replacement token works immediately. A device throttle from Apple triggers `voipCooldownSeconds`. Neither affects the ordinary message token.
+
+To inspect suppression reasons, add `fpush_apns::limits=debug` to `RUST_LOG`. These entries include the domain and omit tokens and payloads.
+
+VoIP limits apply to domains enabled in [`voipDomains`](#voipdomains-experimental-ios-incoming-calls). Keep that list restricted to trusted servers. Limits are held in memory, reset on restart and apply independently on each replica. The gateway tracks up to 65,536 active device windows and 65,536 pending or recently accepted invitations. At capacity, requests needing more space receive a temporary error. The separate token block cache evicts the least recently used entry at the same size.
 
 ### `component`
 
@@ -200,7 +227,7 @@ Keep the normal app topic, e.g. `app.mpjabber.ios`. Use a certificate covering b
 
 - fpush advertises `urn:mpjabber:push:voip:0#<module-name>` to clients on allowed domains. The iOS client registers a separate PushKit device token as `mpjabber#voip-token` in the publish options. Its ordinary APNs token stays in the XEP-0357 node.
 - The account host must support [Tigase encrypted push](https://xeps.tigase.net/docs/push-notifications/encrypt/) including Jingle proposals. Recent Prosody deployments can enable [mod_cloud_notify_encrypted](https://modules.prosody.im/mod_cloud_notify_encrypted) with working AES-GCM authentication tags. The AES key belongs in the enable request, outside publish options. The gateway never needs it.
-- Only a domain JID on the list can publish an encrypted `type="voip"` notification for this path. The gateway forwards its IV and ciphertext immediately to APNs using the PushKit token, `voip` push type, `.voip` topic and expiration zero. Calls bypass message delays. VoIP delivery failures return a temporary error to avoid invalidating the message token. Normal alerts and FCM keep their existing paths.
+- Only a domain JID on the list can publish an encrypted `type="voip"` notification for this path. The gateway forwards its IV and ciphertext immediately to APNs using the PushKit token, `voip` push type, `.voip` topic and expiration zero. Calls bypass message delays and use [`apnsLimits`](#apnslimits). Dropped calls are acknowledged. Transport and provider failures return a temporary error so the account keeps its message registration.
 - At info level check for `APNs accepted VoIP push`. This confirms provider acceptance only. Check actual ringing and answering on a physical iPhone. Keep logs private as other push paths can log device tokens.
 
 #### `fcm`

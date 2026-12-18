@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use a2::{
@@ -11,9 +12,12 @@ use async_trait::async_trait;
 use log::{debug, error};
 use serde_json::Value;
 
-use crate::AppleApnsConfig;
+use crate::{ApnsGuard, ApnsLimits, AppleApnsConfig};
+
 pub struct FpushApns {
     apns: a2::client::Client,
+    guard: Arc<ApnsGuard>,
+    sandbox: bool,
     topic: String,
     voip_domains: Vec<String>,
     additional_data: Option<HashMap<String, Value>>,
@@ -24,22 +28,48 @@ impl FpushApns {
         self.voip_domains.iter().any(|entry| entry == domain)
     }
 
-    pub async fn send_voip(&self, token: &str, iv: &str, encrypted: &str) -> PushResult<()> {
+    pub async fn try_voip(
+        &self,
+        domain: &str,
+        token: &str,
+        iv: &str,
+        encrypted: &str,
+    ) -> Option<PushResult<()>> {
+        if !self.allows_voip(domain) {
+            return None;
+        }
+        Some(self.send_voip(domain, token, iv, encrypted).await)
+    }
+
+    async fn send_voip(
+        &self,
+        domain: &str,
+        token: &str,
+        iv: &str,
+        encrypted: &str,
+    ) -> PushResult<()> {
+        let permit = self
+            .guard
+            .admit(domain, &self.topic, self.sandbox, token, iv, encrypted)?;
         let topic = format!("{}.voip", self.topic);
         let payload = call_payload(&topic, token, iv, encrypted)?;
-        let code = match self.apns.send(payload).await {
-            Ok(response) | Err(a2::Error::ResponseError(response)) => response.code,
+        let response = match self.apns.send(payload).await {
+            Ok(response) | Err(a2::Error::ResponseError(response)) => response,
             Err(_) => {
                 error!("VoIP push transport failed");
                 return Err(PushError::PushEndpointTmp);
             }
         };
+        let reason = response.error.as_ref().map(|error| &error.reason);
+        let code = response.code;
+        let result = voip_result(code, reason);
+        permit.finish(&result);
         if code == 200 {
             log::info!("APNs accepted VoIP push");
         } else {
-            error!("APNs rejected VoIP push (HTTP {code})");
+            error!("APNs rejected VoIP push (HTTP {code}, {reason:?})");
         }
-        response_code_to_push_error(code)
+        result
     }
 
     fn open_cert(filename: &str) -> PushResult<std::fs::File> {
@@ -51,6 +81,10 @@ impl FpushApns {
     }
 
     pub fn init(apns_config: &AppleApnsConfig) -> PushResult<Self> {
+        Self::with_guard(apns_config, Arc::new(ApnsGuard::new(ApnsLimits::default())))
+    }
+
+    pub fn with_guard(apns_config: &AppleApnsConfig, guard: Arc<ApnsGuard>) -> PushResult<Self> {
         let mut certificate = FpushApns::open_cert(apns_config.cert_file_path())?;
 
         let mut client_config = ClientConfig::new(apns_config.endpoint());
@@ -61,6 +95,8 @@ impl FpushApns {
             Ok(apns_conn) => {
                 let wrapped_conn = Self {
                     apns: apns_conn,
+                    guard,
+                    sandbox: matches!(apns_config.endpoint(), a2::Endpoint::Sandbox),
                     topic: apns_config.topic().to_string(),
                     voip_domains: apns_config.voip_domains.clone(),
                     additional_data: apns_config.additional_data().clone(),
@@ -116,6 +152,7 @@ impl PushTrait for FpushApns {
             "Payload send to apple: {}",
             payload.clone().to_json_string().unwrap()
         );
+        let _slot = self.guard.slot()?;
         match self.apns.send(payload).await {
             Ok(response) => {
                 debug!(
@@ -132,6 +169,15 @@ impl PushTrait for FpushApns {
                 Err(PushError::PushEndpointTmp)
             }
         }
+    }
+}
+
+fn voip_result(code: u16, reason: Option<&a2::ErrorReason>) -> PushResult<()> {
+    use a2::ErrorReason::{BadDeviceToken, DeviceTokenNotForTopic, TooManyProviderTokenUpdates};
+    match (code, reason) {
+        (400, Some(BadDeviceToken | DeviceTokenNotForTopic)) => Err(PushError::TokenBlocked),
+        (429, Some(TooManyProviderTokenUpdates)) => Err(PushError::PushEndpointTmp),
+        _ => response_code_to_push_error(code),
     }
 }
 
@@ -190,4 +236,38 @@ fn response_code_to_push_error(response_code: u16) -> PushResult<()> {
             Err(PushError::Unknown(ecode))
         }
     }
+}
+
+#[test]
+fn voip_only_blocks_device_specific_rejections() {
+    use a2::ErrorReason::*;
+    for reason in [BadDeviceToken, DeviceTokenNotForTopic] {
+        assert!(matches!(
+            voip_result(400, Some(&reason)),
+            Err(PushError::TokenBlocked)
+        ));
+    }
+    assert!(matches!(
+        voip_result(410, None),
+        Err(PushError::TokenBlocked)
+    ));
+    assert!(matches!(
+        voip_result(429, Some(&TooManyRequests)),
+        Err(PushError::TokenRateLimited)
+    ));
+    assert!(matches!(
+        voip_result(429, Some(&TooManyProviderTokenUpdates)),
+        Err(PushError::PushEndpointTmp)
+    ));
+    for (code, reason) in [
+        (400, BadTopic),
+        (403, BadCertificate),
+        (503, ServiceUnavailable),
+    ] {
+        assert!(matches!(
+            voip_result(code, Some(&reason)),
+            Err(PushError::PushEndpointPersistent | PushError::PushEndpointTmp)
+        ));
+    }
+    assert!(voip_result(200, None).is_ok());
 }

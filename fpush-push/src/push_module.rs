@@ -179,8 +179,9 @@ impl PushModule<fpush_apns::FpushApns> {
         apns_conf: &fpush_apns::AppleApnsConfig,
         blocklist_config: &BlacklistSettings,
         ratelimit_config: &RatelimitSettings,
+        guard: Arc<fpush_apns::ApnsGuard>,
     ) -> Result<PushModule<fpush_apns::FpushApns>> {
-        let apple_push = fpush_apns::FpushApns::init(apns_conf)?;
+        let apple_push = fpush_apns::FpushApns::with_guard(apns_conf, guard)?;
         Self::new(
             identifier,
             blocklist_config,
