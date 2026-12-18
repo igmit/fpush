@@ -8,6 +8,8 @@ pub struct AppleApnsConfig {
     cert_file_path: String,
     cert_password: String,
     topic: String,
+    #[serde(default)]
+    pub(crate) voip_domains: Vec<String>,
     additional_data: Option<HashMap<String, Value>>,
     #[serde(default = "ApnsEndpoint::production")]
     environment: ApnsEndpoint,
@@ -69,4 +71,16 @@ impl ApnsEndpoint {
     fn production() -> Self {
         Self::Production
     }
+}
+
+#[test]
+fn voip_domains_are_opt_in() {
+    let mut config = serde_json::json!({
+        "certFilePath": "test.p12", "certPassword": "", "topic": "app.test"
+    });
+    let standard: AppleApnsConfig = serde_json::from_value(config.clone()).unwrap();
+    assert!(standard.voip_domains.is_empty());
+    config["voipDomains"] = serde_json::json!(["example.test"]);
+    let calls: AppleApnsConfig = serde_json::from_value(config).unwrap();
+    assert_eq!(calls.voip_domains, ["example.test"]);
 }

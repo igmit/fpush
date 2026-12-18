@@ -168,7 +168,7 @@ where
 {
     blocklist: Arc<FpushBlocklist>,
     token_ratelimit: TokenRateLimit,
-    push: Arc<T>,
+    pub(crate) push: Arc<T>,
     identifier: String,
 }
 

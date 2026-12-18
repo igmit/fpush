@@ -9,6 +9,7 @@ use fpush_push::{
     ACCOUNT_WAKE_FEATURE,
 };
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use futures::{SinkExt, StreamExt};
 use log::{debug, error, info, warn};
 
@@ -114,6 +115,11 @@ async fn handle_iq(conn: &mpsc::Sender<Iq>, push_modules: FpushPushArc, stanza: 
                         if push_modules.supports_account_scoped_wakes() {
                             features.push(xmpp_parsers::disco::Feature::new(ACCOUNT_WAKE_FEATURE));
                         }
+                        for module in push_modules.voip_modules(from.domain().as_str()) {
+                            features.push(xmpp_parsers::disco::Feature::new(&format!(
+                                "urn:mpjabber:push:voip:0#{module}"
+                            )));
+                        }
                         let disco_info_result = DiscoInfoResult {
                             node: None,
                             identities: vec![],
@@ -154,6 +160,7 @@ async fn handle_iq(conn: &mpsc::Sender<Iq>, push_modules: FpushPushArc, stanza: 
                     return;
                 }
             };
+            let call = voip_invitation(&from, &iq_payload);
             let (module_id, token, scope) = match parse_push_target(iq_payload) {
                 Ok(target) => target,
                 Err(e) => {
@@ -169,6 +176,15 @@ async fn handle_iq(conn: &mpsc::Sender<Iq>, push_modules: FpushPushArc, stanza: 
                 "Selected push_module {} for JID {} with token {}",
                 module_id, from, token
             );
+            if let Some((device, iv, encrypted)) = call {
+                if let Some(result) = push_modules
+                    .try_voip(&module_id, from.domain().as_str(), &device, &iv, &encrypted)
+                    .await
+                {
+                    handle_push_result(conn, &module_id, "", &result, from, to, iq.id).await;
+                    return;
+                }
+            }
             // handle_push_request
             let push_result = push_modules
                 .push_scoped(&module_id, token.clone(), scope)
@@ -219,6 +235,57 @@ async fn handle_push_result(
     }
 }
 
+// Inspect only the Tigase JMI marker. Ordinary encrypted notifications,
+// priority tags and unrecognized payloads keep the normal alert path.
+fn voip_invitation(from: &Jid, root: &Element) -> Option<(String, String, String)> {
+    if from.node().is_some() || from.resource().is_some() {
+        return None;
+    }
+    const PS: &str = "http://jabber.org/protocol/pubsub";
+    const FORM: &str = "jabber:x:data";
+    let publish = root.get_child("publish", PS)?;
+    let item = publish.get_child("item", PS)?;
+    if publish.children().count() != 1 || item.children().count() != 1 {
+        return None;
+    }
+    let notification = item.get_child("notification", "urn:xmpp:push:0")?;
+    let mut envelopes = notification
+        .children()
+        .filter(|e| e.is("encrypted", "tigase:push:encrypt:0"));
+    let envelope = envelopes.next()?;
+    if envelopes.next().is_some() || envelope.attr("type")? != "voip" {
+        return None;
+    }
+    let iv = envelope.attr("iv")?;
+    let encrypted = envelope.text();
+    if iv.len() != 16
+        || STANDARD.decode(iv).ok()?.len() != 12
+        || encrypted.len() > 4096
+        || STANDARD.decode(&encrypted).ok()?.len() <= 16
+    {
+        return None;
+    }
+    let form = root
+        .get_child("publish-options", PS)?
+        .get_child("x", FORM)?;
+    let mut fields = form
+        .children()
+        .filter(|e| e.is("field", FORM) && e.attr("var") == Some("mpjabber#voip-token"));
+    let field = fields.next()?;
+    if fields.next().is_some() || field.children().count() != 1 {
+        return None;
+    }
+    let token = field.get_child("value", FORM)?.text();
+    if !(64..=512).contains(&token.len())
+        || token.len() % 2 != 0
+        || !token.bytes().all(|c| c.is_ascii_hexdigit())
+        || publish.attr("node")? == token
+    {
+        return None;
+    }
+    Some((token, iv.to_owned(), encrypted))
+}
+
 #[inline(always)]
 fn parse_push_target(iq_payload: Element) -> Result<(String, String, WakeScope)> {
     if let Ok(pubsub) = PubSub::try_from(iq_payload) {
@@ -247,6 +314,7 @@ fn parse_push_target(iq_payload: Element) -> Result<(String, String, WakeScope)>
                             Some("pushModule") if module.is_none() => {
                                 module = field.values.into_iter().next();
                             }
+                            Some("mpjabber#voip-token") => {}
                             Some(ACCOUNT_HINT_OPTION) => {
                                 scope = if !hint_seen && field.values.len() == 1 {
                                     WakeScope::from_account_hint(
@@ -295,6 +363,39 @@ mod tests {
              <field var='FORM_TYPE' type='hidden'><value>http://jabber.org/protocol/pubsub#publish-options</value></field>\
              {fields}</x></publish-options></pubsub>"
         ).parse().unwrap()
+    }
+
+    #[test]
+    fn only_a_tagged_tigase_call_with_a_distinct_token_is_routed_to_voip() {
+        let token = "ab".repeat(32);
+        let field = format!("<field var='mpjabber#voip-token'><value>{token}</value></field>");
+        let domain: Jid = "example.test".parse().unwrap();
+        let xml = format!("<pubsub xmlns='http://jabber.org/protocol/pubsub'>
+            <publish node='messages'><item><notification xmlns='urn:xmpp:push:0'>
+                <encrypted xmlns='tigase:push:encrypt:0' type='voip' iv='AAAAAAAAAAAAAAAA'>AAAAAAAAAAAAAAAAAAAAAAAA</encrypted>
+            </notification></item></publish>
+            <publish-options><x xmlns='jabber:x:data' type='submit'>{field}{MODULE_FIELD}</x></publish-options>
+            </pubsub>");
+        let stanza: Element = xml.parse().unwrap();
+        for sender in [
+            "user@example.test",
+            "user@example.test/app",
+            "example.test/resource",
+        ] {
+            assert!(voip_invitation(&sender.parse().unwrap(), &stanza).is_none());
+        }
+        assert_eq!(voip_invitation(&domain, &stanza).unwrap().0, token);
+        assert_eq!(parse_push_target(stanza).unwrap().1, "messages");
+        for bad in [
+            xml.replace("type='voip'", ""),
+            xml.replace("tigase:", "other:"),
+            xml.replace("iv='A", "iv='!"),
+            xml.replace(&field, ""),
+            xml.replace(&field, &field.repeat(2)),
+            xml.replace("messages", &token),
+        ] {
+            assert!(voip_invitation(&domain, &bad.parse().unwrap()).is_none());
+        }
     }
 
     #[test]

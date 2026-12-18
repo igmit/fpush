@@ -188,6 +188,21 @@ Bundle ID of the main app.
 
 APNS environment to use. Supports `production` and `sandbox`. Default: `production`
 
+##### `voipDomains` (experimental iOS incoming calls)
+
+Optional array of exact, trusted **recipient account server domains** in the existing Apple module's `apns` object. An absent or empty array disables this feature. For example, add this property alongside `topic` and `environment` in `settings.json`:
+
+```json
+"voipDomains": ["example.org"]
+```
+
+Keep the normal app topic, e.g. `app.mpjabber.ios`. Use a certificate covering both the app and its `.voip` topic, and the APNs environment matching the signed app. Restart fpush after changing the configuration. Only allow servers you trust to identify actual calls. They can initiate system ringing and are responsible for authenticating the registration.
+
+- fpush advertises `urn:mpjabber:push:voip:0#<module-name>` to clients on allowed domains. The iOS client registers a separate PushKit device token as `mpjabber#voip-token` in the publish options. Its ordinary APNs token stays in the XEP-0357 node.
+- The account host must support [Tigase encrypted push](https://xeps.tigase.net/docs/push-notifications/encrypt/) including Jingle proposals. Recent Prosody deployments can enable [mod_cloud_notify_encrypted](https://modules.prosody.im/mod_cloud_notify_encrypted) with working AES-GCM authentication tags. The AES key belongs in the enable request, outside publish options. The gateway never needs it.
+- Only a domain JID on the list can publish an encrypted `type="voip"` notification for this path. The gateway forwards its IV and ciphertext immediately to APNs using the PushKit token, `voip` push type, `.voip` topic and expiration zero. Calls bypass message delays. VoIP delivery failures return a temporary error to avoid invalidating the message token. Normal alerts and FCM keep their existing paths.
+- At info level check for `APNs accepted VoIP push`. This confirms provider acceptance only. Check actual ringing and answering on a physical iPhone. Keep logs private as other push paths can log device tokens.
+
 #### `fcm`
 
 This section describes all fcm related push options.

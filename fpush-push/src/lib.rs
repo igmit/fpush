@@ -111,6 +111,42 @@ impl FpushPush {
             .await
     }
 
+    pub fn voip_modules(&self, domain: &str) -> Vec<String> {
+        self.push_modules
+            .iter()
+            .filter_map(|entry| match entry.value().as_ref() {
+                #[cfg(feature = "enable_apns_support")]
+                PushModuleEnum::Apple(module) if module.push.allows_voip(domain) => {
+                    Some(entry.key().clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    // Only the account server may publish calls. Never queue a call behind
+    // message throttling or invalidate the message registration on VoIP failure.
+    pub async fn try_voip(
+        &self,
+        module_id: &str,
+        domain: &str,
+        token: &str,
+        iv: &str,
+        encrypted: &str,
+    ) -> Option<PushRequestResult<()>> {
+        #[cfg(feature = "enable_apns_support")]
+        {
+            let selected = self.push_modules.get(module_id)?.value().clone();
+            if let PushModuleEnum::Apple(module) = selected.as_ref() {
+                if module.push.allows_voip(domain) {
+                    let result = module.push.send_voip(token, iv, encrypted).await;
+                    return Some(result.map_err(|_| PushRequestError::Internal));
+                }
+            }
+        }
+        None
+    }
+
     pub fn supports_account_scoped_wakes(&self) -> bool {
         self.push_modules
             .iter()

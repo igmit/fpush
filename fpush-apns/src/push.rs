@@ -15,10 +15,33 @@ use crate::AppleApnsConfig;
 pub struct FpushApns {
     apns: a2::client::Client,
     topic: String,
+    voip_domains: Vec<String>,
     additional_data: Option<HashMap<String, Value>>,
 }
 
 impl FpushApns {
+    pub fn allows_voip(&self, domain: &str) -> bool {
+        self.voip_domains.iter().any(|entry| entry == domain)
+    }
+
+    pub async fn send_voip(&self, token: &str, iv: &str, encrypted: &str) -> PushResult<()> {
+        let topic = format!("{}.voip", self.topic);
+        let payload = call_payload(&topic, token, iv, encrypted)?;
+        let code = match self.apns.send(payload).await {
+            Ok(response) | Err(a2::Error::ResponseError(response)) => response.code,
+            Err(_) => {
+                error!("VoIP push transport failed");
+                return Err(PushError::PushEndpointTmp);
+            }
+        };
+        if code == 200 {
+            log::info!("APNs accepted VoIP push");
+        } else {
+            error!("APNs rejected VoIP push (HTTP {code})");
+        }
+        response_code_to_push_error(code)
+    }
+
     fn open_cert(filename: &str) -> PushResult<std::fs::File> {
         if let Ok(file) = std::fs::File::open(filename) {
             Ok(file)
@@ -39,6 +62,7 @@ impl FpushApns {
                 let wrapped_conn = Self {
                     apns: apns_conn,
                     topic: apns_config.topic().to_string(),
+                    voip_domains: apns_config.voip_domains.clone(),
                     additional_data: apns_config.additional_data().clone(),
                 };
                 Ok(wrapped_conn)
@@ -70,7 +94,11 @@ impl PushTrait for FpushApns {
                 apns_priority: Some(Priority::High),
                 apns_topic: Some(&self.topic),
                 apns_expiration: Some(
-                    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 4 * 7 * 24 * 3600,
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs()
+                        + 4 * 7 * 24 * 3600,
                 ),
                 apns_push_type: Some(PushType::Alert),
                 ..Default::default()
@@ -105,6 +133,46 @@ impl PushTrait for FpushApns {
             }
         }
     }
+}
+
+fn call_payload<'a>(
+    topic: &'a str,
+    token: &'a str,
+    iv: &str,
+    encrypted: &str,
+) -> PushResult<a2::request::payload::Payload<'a>> {
+    let mut payload = DefaultNotificationBuilder::new().build(
+        token,
+        NotificationOptions {
+            apns_priority: Some(Priority::High),
+            apns_topic: Some(topic),
+            apns_expiration: Some(0),
+            apns_push_type: Some(PushType::Voip),
+            ..Default::default()
+        },
+    );
+    payload
+        .add_custom_data("iv", &iv)
+        .map_err(|_| PushError::PushEndpointPersistent)?;
+    payload
+        .add_custom_data("encrypted", &encrypted)
+        .map_err(|_| PushError::PushEndpointPersistent)?;
+    Ok(payload)
+}
+
+#[test]
+fn voip_payload_is_immediate_and_has_no_message_alert() {
+    let payload = call_payload("app.test.voip", "device", "nonce", "ciphertext").unwrap();
+    assert!(matches!(
+        payload.options.apns_push_type,
+        Some(PushType::Voip)
+    ));
+    assert_eq!(payload.options.apns_expiration, Some(0));
+    assert_eq!(payload.options.apns_topic, Some("app.test.voip"));
+    let json = serde_json::to_value(&payload).unwrap();
+    assert_eq!(json["encrypted"], "ciphertext");
+    assert_eq!(json["iv"], "nonce");
+    assert!(json["aps"].get("alert").is_none());
 }
 
 fn response_code_to_push_error(response_code: u16) -> PushResult<()> {
